@@ -59,15 +59,27 @@ def fetch_teams():
     return pd.DataFrame(rows).sort_values("abbrev").reset_index(drop=True)
 
 
+def _prev_season_id(season_id):
+    start = int(str(season_id)[:4]) - 1
+    return f"{start}{start + 1}"
+
+
 @st.cache_data(ttl=3600)
 def fetch_team_shot_rates(season_id):
-    """Team shots for / against per game (NHL stats API)."""
-    url = f"{STATS}/team/summary?cayenneExp=seasonId={season_id}%20and%20gameTypeId=2"
-    data = _get_json(url).get("data", [])
+    """Team shots for / against per game (NHL stats API).
+    Params are passed via requests (proper encoding) with explicit paging.
+    The error body is included in the exception so failures are diagnosable."""
+    r = requests.get(
+        f"{STATS}/team/summary",
+        params={"limit": -1, "start": 0, "cayenneExp": f"seasonId={season_id} and gameTypeId=2"},
+        timeout=8, headers={"User-Agent": "nhl-sog-props-app"})
+    if not r.ok:
+        raise ValueError(f"HTTP {r.status_code} for season {season_id}: {r.text[:200]}")
+    data = r.json().get("data", [])
     rows = [{"name": d["teamFullName"], "sf": float(d["shotsForPerGame"]), "sa": float(d["shotsAgainstPerGame"])}
             for d in data]
     if len(rows) < 30:
-        raise ValueError(f"Team shot table returned only {len(rows)} teams.")
+        raise ValueError(f"Team shot table returned only {len(rows)} teams for season {season_id}.")
     return pd.DataFrame(rows)
 
 
@@ -210,18 +222,29 @@ except Exception as e:
 season_id = current_season_id()
 shot_rates = None
 rate_warning = None
-try:
-    rates = fetch_team_shot_rates(season_id)
+rates, used_season, first_err = None, season_id, None
+for sid in (season_id, _prev_season_id(season_id)):
+    try:
+        rates = fetch_team_shot_rates(sid)
+        used_season = sid
+        break
+    except Exception as e:
+        first_err = first_err or f"{type(e).__name__}: {e}"
+if rates is not None:
     merged = teams_df.merge(rates, on="name", how="left")
     missing = merged[merged["sa"].isna()]["abbrev"].tolist()
     shot_rates = merged.set_index("abbrev")
     if missing:
         rate_warning = f"No shot-rate match for: {', '.join(missing)}. Opponent factor = 1.00 for those teams."
-except Exception as e:
+    elif used_season != season_id:
+        rate_warning = (
+            f"ℹ️ Current-season team shot rates are unavailable from the NHL stats API, so opponent "
+            f"adjustment uses last season ({used_season[:4]}-{used_season[4:]}) rates. "
+            f"Current-season error: `{first_err}`")
+else:
     rate_warning = (
         "⚠️ Opponent shot-rate data failed to load, so the opponent adjustment is OFF "
-        f"(factor = 1.00). Error: `{type(e).__name__}: {e}`"
-    )
+        f"(factor = 1.00). Error: `{first_err}`")
 
 # -----------------------------------------------------------------------------
 # 4. SIDEBAR CONTROLS & INPUTS
