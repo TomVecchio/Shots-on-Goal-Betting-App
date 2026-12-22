@@ -69,11 +69,11 @@ def _prev_season_id(season_id):
 def fetch_team_shot_rates(season_id):
     """Team shots for / against per game (NHL stats API).
     Params are passed via requests (proper encoding) with explicit paging.
-    The stats API now requires a season RANGE (seasonId<=X and seasonId>=X); exact seasonId=X returns "Unsupported request (SEASON)".
+    The stats API now requires a season RANGE (gameTypeId=2 and seasonId<=X and seasonId>=X, in that order); exact seasonId=X returns "Unsupported request (SEASON)".
     The error body is included in the exception so failures are diagnosable."""
     r = requests.get(
         f"{STATS}/team/summary",
-        params={"limit": -1, "start": 0, "cayenneExp": f"seasonId<={season_id} and seasonId>={season_id} and gameTypeId=2"},
+        params={"limit": -1, "start": 0, "cayenneExp": f"gameTypeId=2 and seasonId<={season_id} and seasonId>={season_id}"},
         timeout=8, headers={"User-Agent": "nhl-sog-props-app"})
     if not r.ok:
         raise ValueError(f"HTTP {r.status_code} for season {season_id}: {r.text[:200]}")
