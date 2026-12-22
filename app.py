@@ -53,6 +53,7 @@ def fetch_teams():
         rows.append({
             "abbrev": t["teamAbbrev"]["default"],
             "name": t.get("teamName", {}).get("default", ""),
+            "gp": int(t.get("gamesPlayed", 0) or 0),
         })
     if len(rows) < 30:
         raise ValueError(f"Standings returned only {len(rows)} teams; expected ~32.")
@@ -81,6 +82,26 @@ def fetch_team_shot_rates(season_id):
     if len(rows) < 30:
         raise ValueError(f"Team shot table returned only {len(rows)} teams for season {season_id}.")
     return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=3600)
+def fetch_team_sa_from_clubstats(abbrevs_gp):
+    """Fallback: team shots-against per game = sum of goalies' shotsAgainst / team GP,
+    from the same api-web endpoint the roster fetch uses. abbrevs_gp: tuple of (abbrev, team_gp)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(item):
+        ab, gp = item
+        data = _get_json(f"{WEB}/club-stats/{ab}/now")
+        sa = sum(float(g.get("shotsAgainst", 0) or 0) for g in data.get("goalies", []))
+        return {"abbrev": ab, "sa": sa / gp if gp and sa > 0 else float("nan")}
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = list(ex.map(one, abbrevs_gp))
+    df = pd.DataFrame(rows)
+    if df["sa"].notna().sum() < 30:
+        raise ValueError("Club-stats fallback produced shots-against for fewer than 30 teams.")
+    return df.set_index("abbrev")
 
 
 @st.cache_data(ttl=3600)
@@ -222,14 +243,14 @@ except Exception as e:
 season_id = current_season_id()
 shot_rates = None
 rate_warning = None
-rates, used_season, first_err = None, season_id, None
+rates, used_season, errs = None, season_id, []
 for sid in (season_id, _prev_season_id(season_id)):
     try:
         rates = fetch_team_shot_rates(sid)
         used_season = sid
         break
     except Exception as e:
-        first_err = first_err or f"{type(e).__name__}: {e}"
+        errs.append(f"{sid}: {type(e).__name__}: {e}")
 if rates is not None:
     merged = teams_df.merge(rates, on="name", how="left")
     missing = merged[merged["sa"].isna()]["abbrev"].tolist()
@@ -239,12 +260,17 @@ if rates is not None:
     elif used_season != season_id:
         rate_warning = (
             f"ℹ️ Current-season team shot rates are unavailable from the NHL stats API, so opponent "
-            f"adjustment uses last season ({used_season[:4]}-{used_season[4:]}) rates. "
-            f"Current-season error: `{first_err}`")
+            f"adjustment uses last season ({used_season[:4]}-{used_season[4:]}) rates. Error: `{errs[0]}`")
 else:
-    rate_warning = (
-        "⚠️ Opponent shot-rate data failed to load, so the opponent adjustment is OFF "
-        f"(factor = 1.00). Error: `{first_err}`")
+    try:
+        shot_rates = fetch_team_sa_from_clubstats(tuple(zip(teams_df["abbrev"], teams_df["gp"])))
+        rate_warning = (
+            "ℹ️ NHL stats API rejected the team shot-rate request, so shots-against per game is computed "
+            "from current-season goalie totals (api-web). Stats API errors: " + " | ".join(f"`{x}`" for x in errs))
+    except Exception as e:
+        rate_warning = (
+            "⚠️ Opponent shot-rate data failed to load, so the opponent adjustment is OFF (factor = 1.00). "
+            "Errors: " + " | ".join(f"`{x}`" for x in errs + [f"clubstats: {type(e).__name__}: {e}"]))
 
 # -----------------------------------------------------------------------------
 # 4. SIDEBAR CONTROLS & INPUTS
